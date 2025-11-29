@@ -6,11 +6,7 @@ hydra/job_logging: colorlog
 hydra/hydra_logging: colorlog
 
 dataset_dirs: 
-  - '/nfs-shared-2/data/contractors/dataset_6xx'
-  - '/nfs-shared-2/data/contractors/dataset_7xx'
-  - '/nfs-shared-2/data/contractors/dataset_8xx'
-  - '/nfs-shared-2/data/contractors/dataset_9xx'
-  - '/nfs-shared-2/data/contractors/dataset_10xx'
+  - '/home/shilong/shilong_projects/MineStudio/data/minestudio-data-10xx-v110'
 
 batch_size: 8
 num_workers: 6

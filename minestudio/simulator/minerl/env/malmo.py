@@ -610,12 +610,38 @@ class MinecraftInstance(object):
 
         self._logger.info("Starting Minecraft process: " + str(cmd_to_print))
         
+        # 修复GLIBCXX版本冲突：优先使用系统的libstdc++而不是conda的
+        # 设置环境变量，排除conda环境的lib目录
+        env = os.environ.copy()
+        conda_prefix = env.get('CONDA_PREFIX', '')
+        ld_library_path = env.get('LD_LIBRARY_PATH', '')
+        
+        # 构建新的LD_LIBRARY_PATH，完全排除conda环境的lib目录
+        system_lib_paths = ['/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu']
+        
+        if ld_library_path:
+            paths = ld_library_path.split(':')
+            # 排除conda环境的lib目录，保留其他路径
+            if conda_prefix:
+                paths = [p for p in paths if p and not p.startswith(conda_prefix + '/lib')]
+            # 将系统库路径放在最前面
+            new_paths = system_lib_paths + paths
+            env['LD_LIBRARY_PATH'] = ':'.join(new_paths)
+        else:
+            env['LD_LIBRARY_PATH'] = ':'.join(system_lib_paths)
+        
+        # 使用LD_PRELOAD强制使用系统的libstdc++（如果存在）
+        system_libstdcxx = '/usr/lib/x86_64-linux-gnu/libstdc++.so.6'
+        if os.path.exists(system_libstdcxx):
+            env['LD_PRELOAD'] = system_libstdcxx
+        
         minecraft_process = psutil.Popen(cmd,
                                          cwd=working_dir,
                                          stdin=subprocess.DEVNULL,
                                          stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT,
-                                         start_new_session=True
+                                         start_new_session=True,
+                                         env=env
                                          )
         
         return minecraft_process
