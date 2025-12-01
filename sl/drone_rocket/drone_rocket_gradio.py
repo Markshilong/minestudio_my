@@ -13,6 +13,9 @@ from PIL import Image, ImageDraw
 import airsim
 # from minestudio.utils.realtime_sam.sam2.build_sam import build_sam2_camera_predictor
 from sam2.build_sam import build_sam2_camera_predictor
+from minestudio.models import RocketPolicy, load_rocket_policy
+from minestudio.utils.vpt_lib.actions import ActionTransformer, Buttons
+from minestudio.utils.vpt_lib.action_mapping import CameraHierarchicalMapping
 
 # AirSim-based Session class for drone control
 class Session:
@@ -40,6 +43,15 @@ class Session:
         self.image_history = []
         self.client = None  # AirSim client, initialized in reset
         self.is_armed = False  # Track if drone is armed
+        self.agent = None  # Agent model, loaded in reset
+        self.state = None  # Agent state
+        self.action_transformer = None  # Action transformer, initialized in reset
+        self.action_mapper = None  # Action mapper, initialized in reset
+        # Debug info for action tracking
+        self.last_policy_action = None  # Last policy action from agent
+        self.last_env_action = None  # Last env action (Minecraft format)
+        self.last_airsim_action = None  # Last AirSim action
+        self.last_conversion_debug = []  # Last conversion debug info
     
     def _execute_action(self, action):
         """Execute an action in AirSim. Helper method to avoid code duplication.
@@ -87,6 +99,229 @@ class Session:
         else:
             # Default: hover
             self.client.hoverAsync().join()
+    
+    def _policy_action_to_airsim_action(self, policy_action, verbose=False):
+        """Convert RocketPolicy output action to AirSim action format.
+        完全模仿 env.step() 内部的 agent_action_to_env_action() 转换过程。
+        
+        Args:
+            policy_action: Dict with 'buttons' and 'camera' tensors from RocketPolicy
+                          When using input_shape="*", these are scalars or 1D arrays
+            verbose: If True, print detailed conversion steps
+            
+        Returns:
+            Tuple of (env_action, airsim_action, debug_info):
+            - env_action: Dict with Minecraft action keys (forward, back, left, right, camera, etc.)
+            - airsim_action: Dict with AirSim action keys (move_forward, move_backward, etc.)
+            - debug_info: List of debug strings for printing
+        """
+        debug_info = []
+        
+        try:
+            # Step 1: 打印原始 Rocket Model 输出
+            if verbose:
+                if isinstance(policy_action["buttons"], torch.Tensor):
+                    buttons_str = f"tensor(shape={policy_action['buttons'].shape}, dtype={policy_action['buttons'].dtype})"
+                else:
+                    buttons_str = str(policy_action["buttons"])
+                
+                if isinstance(policy_action["camera"], torch.Tensor):
+                    camera_str = f"tensor(shape={policy_action['camera'].shape}, dtype={policy_action['camera'].dtype})"
+                else:
+                    camera_str = str(policy_action["camera"])
+                
+                debug_info.append(f"🔹 Rocket Model: {{'buttons': {buttons_str}, 'camera': {camera_str}}}")
+            
+            # Step 2: 完全模仿 agent_action_to_env_action() 的转换过程
+            # 参考 entry.py:147-169
+            action = policy_action.copy()
+            
+            # Step 2.1: 处理 tuple 格式（如果需要）
+            if isinstance(action, tuple):
+                action = {
+                    'buttons': action[0], 
+                    'camera': action[1], 
+                }
+            
+            # Step 2.2: 转换为 numpy（完全模仿 entry.py:162-166）
+            if isinstance(action["buttons"], torch.Tensor):
+                buttons_numpy = action["buttons"].cpu().numpy()
+            else:
+                buttons_numpy = action["buttons"]
+                
+            if isinstance(action["camera"], torch.Tensor):
+                camera_numpy = action["camera"].cpu().numpy()
+            else:
+                camera_numpy = action["camera"]
+            
+            action_numpy = {
+                "buttons": buttons_numpy,
+                "camera": camera_numpy
+            }
+            
+            # Step 2.3: 确保有正确的batch维度（用于action_mapper）
+            # action_mapper.to_factored 需要batch维度
+            if buttons_numpy.ndim == 0:
+                buttons_numpy = buttons_numpy[None]  # scalar -> (1,)
+            elif buttons_numpy.ndim == 1 and len(buttons_numpy) == 1:
+                buttons_numpy = buttons_numpy  # Already (1,)
+            else:
+                # 如果是多维，取第一个
+                buttons_numpy = buttons_numpy[0] if buttons_numpy.ndim > 0 else buttons_numpy
+                buttons_numpy = np.array([buttons_numpy]) if np.isscalar(buttons_numpy) else buttons_numpy[None]
+            
+            if camera_numpy.ndim == 0:
+                camera_numpy = camera_numpy[None]  # scalar -> (1,)
+            elif camera_numpy.ndim == 1 and len(camera_numpy) == 1:
+                camera_numpy = camera_numpy  # Already (1,)
+            else:
+                camera_numpy = camera_numpy[0] if camera_numpy.ndim > 0 else camera_numpy
+                camera_numpy = np.array([camera_numpy]) if np.isscalar(camera_numpy) else camera_numpy[None]
+            
+            # Step 2.4: 转换为 factored action（完全模仿 entry.py:167）
+            action_dict = {
+                "buttons": buttons_numpy,
+                "camera": camera_numpy
+            }
+            factored_action = self.action_mapper.to_factored(action_dict)
+            
+            # Step 2.5: 转换为环境格式（完全模仿 entry.py:168）
+            env_action = self.action_transformer.policy2env(factored_action)
+            
+            if verbose:
+                # 格式化Minecraft环境动作输出
+                # policy2env() 返回的字典包含所有按键（Buttons.ALL）和 camera
+                # 按键值应该是标量（单个值），因为 numpy_to_dict() 会从数组中提取单个值
+                mc_actions = []
+                
+                # 先显示所有非零的按键动作
+                button_actions = []
+                for key, value in env_action.items():
+                    if key == "camera":
+                        continue  # camera 单独处理
+                    
+                    # 处理按键值（应该是标量，但可能是数组）
+                    # 从 policy2env() 的实现看，按键值应该是标量（单个值）
+                    # 因为 numpy_to_dict() 会从数组中提取单个值: out = {name: acs["buttons"][..., i] for ...}
+                    if isinstance(value, np.ndarray):
+                        # 如果是数组，提取标量值
+                        if value.ndim == 0:
+                            val = value.item()
+                        elif value.size == 1:
+                            val = value.item()
+                        else:
+                            # 如果是多维数组，取第一个元素
+                            val = value.flat[0]
+                    else:
+                        # 标量值
+                        val = value
+                    
+                    # 按键值应该是 0 或 1（uint8）
+                    # 显示所有非零的按键
+                    if val != 0:
+                        button_actions.append(f"{key}={int(val)}")
+                
+                # 显示按键动作（如果有）
+                if button_actions:
+                    mc_actions.extend(button_actions)
+                # 注意：如果所有按键都是0，这里不会显示任何按键，这是正常的
+                # 因为 Minecraft 动作可能只有 camera 移动，没有按键按下
+                # 例如：只转动视角（camera）而不移动（forward/back/left/right都是0）
+                
+                # 显示 camera（总是显示，因为它是连续值）
+                if "camera" in env_action:
+                    camera_value = env_action["camera"]
+                    if isinstance(camera_value, np.ndarray):
+                        # 处理不同维度的 camera 数组
+                        if camera_value.ndim == 0:
+                            cam_val = camera_value.item()
+                            mc_actions.append(f"camera={cam_val:.2f}")
+                        elif camera_value.size >= 2:
+                            # 取前两个值（pitch, yaw）
+                            if camera_value.ndim == 1:
+                                cam_val = camera_value[:2]
+                            else:
+                                # 如果是多维，取第一个batch的第一个元素
+                                cam_val = camera_value.flat[:2] if camera_value.size >= 2 else camera_value
+                            mc_actions.append(f"camera=[{cam_val[0]:.2f}, {cam_val[1]:.2f}]")
+                        else:
+                            mc_actions.append(f"camera={camera_value}")
+                    else:
+                        mc_actions.append(f"camera={camera_value}")
+                
+                if mc_actions:
+                    debug_info.append(f"🔹 Rocket Model mc env.step() 转换: {', '.join(mc_actions)}")
+                else:
+                    debug_info.append("🔹 Rocket Model mc env.step() 转换: 无动作")
+            
+            # Step 3: 将Minecraft动作映射到AirSim动作
+            airsim_action = NOOP_ACTION.copy()
+            
+            # Map movement actions
+            if env_action.get("forward", 0) == 1:
+                airsim_action["move_forward"] = 1
+            elif env_action.get("back", 0) == 1:
+                airsim_action["move_backward"] = 1
+            
+            if env_action.get("left", 0) == 1:
+                airsim_action["move_left"] = 1
+            elif env_action.get("right", 0) == 1:
+                airsim_action["move_right"] = 1
+            
+            # Map camera to rotation (simplified mapping)
+            camera_delta = env_action.get("camera", np.array([0, 0]))
+            if isinstance(camera_delta, np.ndarray) and len(camera_delta) == 2:
+                # camera[0] is pitch (up/down), camera[1] is yaw (left/right)
+                yaw_delta = camera_delta[1]  # yaw rotation
+                pitch_delta = camera_delta[0]  # pitch (can map to move_up/down)
+                
+                # Map yaw to rotation
+                if abs(yaw_delta) > 1.0:  # threshold to avoid noise
+                    if yaw_delta > 0:
+                        airsim_action["rotate_right"] = 1
+                    else:
+                        airsim_action["rotate_left"] = 1
+                
+                # Map pitch to vertical movement (optional)
+                if abs(pitch_delta) > 1.0:
+                    if pitch_delta > 0:
+                        airsim_action["move_down"] = 1
+                    else:
+                        airsim_action["move_up"] = 1
+            
+            # If no movement action, hover
+            has_movement = any([
+                airsim_action.get("move_forward", 0),
+                airsim_action.get("move_backward", 0),
+                airsim_action.get("move_left", 0),
+                airsim_action.get("move_right", 0),
+                airsim_action.get("move_up", 0),
+                airsim_action.get("move_down", 0),
+                airsim_action.get("rotate_left", 0),
+                airsim_action.get("rotate_right", 0),
+            ])
+            if not has_movement:
+                airsim_action["hover"] = 1
+            
+            if verbose:
+                # 格式化AirSim动作输出
+                airsim_actions = []
+                for key, value in airsim_action.items():
+                    if value != 0:
+                        airsim_actions.append(key)
+                if airsim_actions:
+                    debug_info.append(f"🔹 Rocket Model AirSim 转换: {', '.join(airsim_actions)}")
+                else:
+                    debug_info.append("🔹 Rocket Model AirSim 转换: hover (悬停)")
+            
+            return env_action, airsim_action, debug_info
+        except Exception as e:
+            error_msg = f"转换policy动作到AirSim动作时出错: {e}"
+            debug_info.append(error_msg)
+            print(error_msg)
+            import traceback
+            traceback.print_exc()
+            return {}, NOOP_ACTION.copy(), debug_info
     
     def _set_velocity_command(self, action):
         """Set velocity command without waiting for completion.
@@ -179,6 +414,11 @@ class Session:
         """Reset the AirSim environment: connect, takeoff, and get FPV image."""
         self.image_history = []
         self.num_steps = 0
+        # Clear debug info
+        self.last_policy_action = None
+        self.last_env_action = None
+        self.last_airsim_action = None
+        self.last_conversion_debug = []
         
         try:
             # Connect to AirSim
@@ -213,21 +453,33 @@ class Session:
                 time.sleep(0.1)
                 self.client.hoverAsync().join()
             
-            # Load agent model if model_path is provided
-            if self.model_path and self.model_path != "":
-                try:
-                    print(f"加载Agent模型: {self.model_path}")
-                    # TODO: Implement agent loading for drone
-                    # For now, agent loading is placeholder
-                    # if os.path.exists(self.model_path):
-                    #     agent = load_drone_policy(self.model_path)
-                    # else:
-                    #     agent = DronePolicy.from_pretrained(self.model_path)
-                    # self.agent = agent.to("cuda")
-                    # self.agent.eval()
-                    print("Agent模型加载功能待实现")
-                except Exception as e:
-                    print(f"Agent模型加载失败: {e}")
+            # Load agent model - 完全模仿 utils.py 的加载方式
+            # model_path 现在有默认值，所以总是会尝试加载
+            try:
+                print(f"加载Agent模型: {self.model_path}")
+                if os.path.exists(self.model_path):
+                    agent = load_rocket_policy(self.model_path)
+                else:
+                    agent = RocketPolicy.from_pretrained(self.model_path)
+                self.agent = agent.to("cuda")
+                self.agent.eval()
+                print(f"✓ Agent模型加载成功: {self.model_path}")
+                
+                # Initialize action transformer and mapper for converting policy output to env format
+                self.action_transformer = ActionTransformer(
+                    camera_maxval=10,
+                    camera_binsize=2,
+                    camera_quantization_scheme="linear",
+                    camera_mu=5,
+                )
+                self.action_mapper = CameraHierarchicalMapping(n_camera_bins=11)
+            except Exception as e:
+                print(f"Agent模型加载失败: {e}")
+                import traceback
+                traceback.print_exc()
+                self.agent = None
+                self.action_transformer = None
+                self.action_mapper = None
             
             # Clear agent memory
             self.clear_agent_memory()
@@ -273,25 +525,44 @@ class Session:
                 # No input action, use agent or default
                 if hasattr(self, "agent") and self.agent is not None:
                     # Prepare observation for agent
-                    obj_id = torch.tensor(SEGMENT_MAPPING.get(self.segment_type, 0))
-                    obj_mask = self.obj_mask if self.obj_mask is not None else np.zeros((224, 224), dtype=np.uint8)
+                    # Format should match what RocketPolicy expects: (h, w, c) for image, (h, w) for mask
+                    # get_action with input_shape="*" will automatically add batch and time dimensions
+                    
+                    # obj_id: scalar tensor (will be expanded to (1,) by get_action)
+                    obj_id = torch.tensor(SEGMENT_MAPPING.get(self.segment_type, 0), dtype=torch.long)
+                    
+                    # obj_mask: resize to (224, 224) if needed
+                    obj_mask = self.obj_mask if self.obj_mask is not None else np.zeros((360, 640), dtype=np.uint8)
                     obj_mask = obj_mask.astype(np.uint8)
                     if obj_mask.shape != (224, 224):
                         obj_mask = cv2.resize(obj_mask, (224, 224), interpolation=cv2.INTER_NEAREST)
-                    obj_mask = torch.tensor(obj_mask, dtype=torch.uint8)
+                    obj_mask = torch.tensor(obj_mask, dtype=torch.uint8)  # (224, 224)
                     
-                    # Resize current image for agent observation
+                    # Resize current image for agent observation: (360, 640, 3) -> (224, 224, 3)
                     obs_image = cv2.resize(self.current_image, (224, 224), interpolation=cv2.INTER_CUBIC)
-                    obs_image = torch.tensor(obs_image, dtype=torch.float32).permute(2, 0, 1) / 255.0
+                    obs_image = torch.tensor(obs_image, dtype=torch.float32) / 255.0  # (224, 224, 3)
                     
                     obs = {
-                        'image': obs_image,
+                        'image': obs_image,  # (224, 224, 3) - will be expanded to (1, 1, 224, 224, 3) by get_action
                         'segment': {
-                            'obj_id': obj_id,
-                            'obj_mask': obj_mask,
+                            'obj_id': obj_id,  # scalar - will be expanded to (1, 1) by get_action
+                            'obj_mask': obj_mask,  # (224, 224) - will be expanded to (1, 1, 224, 224) by get_action
                         }
                     }
-                    action_to_execute, self.state = self.agent.get_action(obs, self.state, input_shape="*")
+                    # Get action from agent: returns (buttons, camera) tensors
+                    # input_shape="*" means single instance, get_action will add batch and time dims
+                    policy_action, self.state = self.agent.get_action(obs, self.state, input_shape="*")
+                    
+                    # Convert policy action to env format, then to AirSim action (with verbose output)
+                    env_action, airsim_action, conversion_debug = self._policy_action_to_airsim_action(policy_action, verbose=True)
+                    
+                    # Save debug info
+                    self.last_policy_action = policy_action
+                    self.last_env_action = env_action
+                    self.last_airsim_action = airsim_action
+                    self.last_conversion_debug = conversion_debug  # Save for later printing
+                    
+                    action_to_execute = airsim_action
             
             # 在步进前，设置速度命令（不等待完成）
             # 参考 test_airsim_step.py 的方式
@@ -335,11 +606,14 @@ class Session:
     def clear_agent_memory(self):
         """Clear the agent's memory."""
         self.num_steps = 0
-        # TODO: If agent model is loaded, reset its state here
-        if hasattr(self, "agent"):
+        if hasattr(self, "agent") and self.agent is not None:
             # Reset agent state if agent exists
             if hasattr(self.agent, "initial_state"):
                 self.state = self.agent.initial_state()
+            else:
+                self.state = None
+        else:
+            self.state = None
     
     def clear_points(self):
         """Clear all points."""
@@ -467,8 +741,8 @@ def step_fn(act_key, steps, session):
 def loop_step_fn(steps, session):
     """调用 agent model 执行步进，如果 agent 不存在则提示错误"""
     # 检查 agent 是否存在
-    if not hasattr(session, "agent") or session.agent is None:
-        status = "model 不存在"
+    if session.agent is None:
+        status = "错误: Agent 模型未加载，请先点击 'Reset Environment' 按钮"
         yield session.current_image, session.num_steps, status, session
         return
     
@@ -477,7 +751,56 @@ def loop_step_fn(steps, session):
         # agent 会在 session.step() 内部被调用（当 action 为 None 时）
         action = None  # None 表示使用 agent
         image = session.step(action)
-        status = f"Running Agent `Drone Rocket` steps: {i+1}/{steps}. "
+        
+        # 构建调试信息
+        debug_info = []
+        
+        # 使用保存的转换调试信息（包含完整的转换过程）
+        if hasattr(session, 'last_conversion_debug') and session.last_conversion_debug:
+            debug_info.extend(session.last_conversion_debug)
+        else:
+            # 如果没有保存的调试信息，使用旧的格式（向后兼容）
+            if session.last_env_action is not None:
+                env_actions = []
+                for key, value in session.last_env_action.items():
+                    if isinstance(value, np.ndarray):
+                        if np.any(value != 0):
+                            if len(value) == 2:
+                                env_actions.append(f"{key}=[{value[0]:.2f}, {value[1]:.2f}]")
+                            else:
+                                env_actions.append(f"{key}={value}")
+                    elif value != 0:
+                        env_actions.append(f"{key}={value}")
+                if env_actions:
+                    debug_info.append(f"🔹 Rocket Model动作 (Minecraft格式): {', '.join(env_actions)}")
+                else:
+                    debug_info.append("🔹 Rocket Model动作 (Minecraft格式): 无动作")
+            else:
+                debug_info.append("🔹 Rocket Model动作 (Minecraft格式): 未获取")
+        
+        # 输出 AirSim 中无人机实际执行的动作
+        if session.last_airsim_action is not None:
+            airsim_actions = []
+            for key, value in session.last_airsim_action.items():
+                if value != 0:
+                    airsim_actions.append(key)
+            if airsim_actions:
+                debug_info.append(f"🚁 AirSim 实际执行动作: {', '.join(airsim_actions)}")
+            else:
+                debug_info.append("🚁 AirSim 实际执行动作: hover (悬停)")
+        else:
+            debug_info.append("🚁 AirSim 实际执行动作: 未获取")
+        
+        status = f"Running Agent `Drone Rocket` steps: {i+1}/{steps}\n" + "\n".join(debug_info)
+        
+        # 同时输出到终端
+        print(f"\n{'='*60}")
+        print(f"Step {i+1}/{steps} - Drone Rocket Agent")
+        print(f"{'='*60}")
+        for info in debug_info:
+            print(info)
+        print(f"{'='*60}\n")
+        
         yield image, session.num_steps, status, session
 
 def clear_memory_fn(session):
@@ -640,7 +963,7 @@ def draw_gradio_components(args):
                         label="Real-time Environment Observation", 
                         streaming=True
                     )
-                    display_status = gr.Textbox("Status Bar", interactive=False, show_label=False)
+                    display_status = gr.Textbox("Status Bar", interactive=False, show_label=False, lines=5, max_lines=10)
             
             with gr.Column(scale=1):
                 
@@ -719,7 +1042,7 @@ def draw_gradio_components(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=7862)
-    parser.add_argument("--model-path", type=str, default="")
+    parser.add_argument("--model-path", type=str, default="CraftJarvis/MineStudio_ROCKET-1.12w_EMA")
     parser.add_argument("--sam-path", type=str, default="/home/mark/MSSN_local/minestudio_my/minestudio/utils/realtime_sam/checkpoints", help="SAM checkpoint path")
     parser.add_argument("--molmo-id", type=str, default="molmo-72b-0924")
     parser.add_argument("--molmo-url", type=str, default="http://127.0.0.1:8000/v1")
